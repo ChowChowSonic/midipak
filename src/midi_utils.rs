@@ -52,10 +52,12 @@ pub fn load_midi(path: &Path) -> Result<MidiData> {
     let mut raw_note_on: Vec<(u8, u64, u8, u8)> = Vec::new(); // (channel, tick, pitch, vel)
     let mut raw_note_off: Vec<(u8, u64, u8)> = Vec::new(); // (channel, tick, pitch)
     let mut channel_programs: HashMap<u8, u8> = HashMap::new();
-    let mut track_names: Vec<String> = Vec::new();
+    let mut channel_to_name: HashMap<u8, String> = HashMap::new();
 
     for track in smf.tracks.iter() {
         let mut tick: u64 = 0;
+        let mut current_name: Option<String> = None;
+        let mut track_channels: Vec<u8> = Vec::new();
         for event in track.iter() {
             tick += event.delta.as_int() as u64;
             match event.kind {
@@ -70,7 +72,7 @@ pub fn load_midi(path: &Path) -> Result<MidiData> {
                             raw_ts.push((tick, vec![n as u32, 2u32.pow(d as u32)]));
                         }
                         TrackName(name) => {
-                            track_names.push(String::from_utf8_lossy(name).to_string());
+                            current_name = Some(String::from_utf8_lossy(name).to_string());
                         }
                         _ => {}
                     }
@@ -81,6 +83,9 @@ pub fn load_midi(path: &Path) -> Result<MidiData> {
                         MidiMessage::NoteOn { key, vel } => {
                             if vel.as_int() > 0 {
                                 raw_note_on.push((ch, tick, key.as_int(), vel.as_int()));
+                                if !track_channels.contains(&ch) {
+                                    track_channels.push(ch);
+                                }
                             } else {
                                 raw_note_off.push((ch, tick, key.as_int()));
                             }
@@ -95,6 +100,11 @@ pub fn load_midi(path: &Path) -> Result<MidiData> {
                     }
                 }
                 _ => {}
+            }
+        }
+        if let Some(name) = current_name {
+            for ch in track_channels {
+                channel_to_name.entry(ch).or_insert(name.clone());
             }
         }
     }
@@ -218,16 +228,16 @@ pub fn load_midi(path: &Path) -> Result<MidiData> {
 
     // Build tracks
     let mut tracks = Vec::new();
-    let mut used_names = 0;
     for (ch, notes) in channel_notes {
         let is_drum = ch == 9;
         let program = channel_programs.get(&ch).copied().unwrap_or(0);
         let name = if is_drum {
             "Drums".to_string()
         } else {
-            let n = track_names.get(used_names).cloned();
-            used_names += 1;
-            n.unwrap_or_else(|| format!("Channel {}", ch))
+            channel_to_name
+                .get(&ch)
+                .cloned()
+                .unwrap_or_else(|| format!("Channel {}", ch))
         };
 
         tracks.push(MidiTrack {
@@ -717,5 +727,137 @@ mod tests {
         assert!((data.tempos[1].bpm - 60.0).abs() < 0.1);
         // First tempo at t=0, second at t=0.5s (one beat at 120 BPM)
         assert!(data.tempos[1].time > 0.49 && data.tempos[1].time < 0.51);
+    }
+
+    #[test]
+    fn load_midi_multi_track_names_match_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi_track_names.mid");
+
+        // Track 0: tempo track (no notes)
+        let tempo_track = vec![tempo_event(500_000, 0), end_of_track(0)];
+
+        // Track 1: "Piano" on channel 0 with notes
+        let piano_track = vec![
+            track_name_event(b"Piano", 0),
+            program_change(0, 0, 0),
+            note_on(0, 60, 80, 0),
+            note_off(0, 60, 0, 480),
+            end_of_track(0),
+        ];
+
+        // Track 2: "Guitar" on channel 1 with notes
+        let guitar_track = vec![
+            track_name_event(b"Guitar", 0),
+            program_change(1, 25, 0),
+            note_on(1, 64, 90, 0),
+            note_off(1, 64, 0, 480),
+            end_of_track(0),
+        ];
+
+        // Track 3: "Drums" on channel 9
+        let drums_track = vec![
+            track_name_event(b"Drums", 0),
+            note_on(9, 36, 100, 0),
+            note_off(9, 36, 0, 120),
+            end_of_track(0),
+        ];
+
+        // Track 4: "Bass" on channel 2 with notes
+        let bass_track = vec![
+            track_name_event(b"Bass", 0),
+            program_change(2, 33, 0),
+            note_on(2, 36, 70, 0),
+            note_off(2, 36, 0, 480),
+            end_of_track(0),
+        ];
+
+        let header = Header::new(Format::Parallel, Timing::Metrical(num::u15::new(480)));
+        write_midi(
+            &path,
+            header,
+            vec![
+                tempo_track,
+                piano_track,
+                guitar_track,
+                drums_track,
+                bass_track,
+            ],
+        );
+
+        let data = load_midi(&path).unwrap();
+        assert_eq!(data.tracks.len(), 4);
+
+        // Build a map of name -> channel to check correctness
+        let mut name_to_channel: Vec<(&str, u8)> = data
+            .tracks
+            .iter()
+            .map(|t| (t.name.as_str(), t.channel))
+            .collect();
+        name_to_channel.sort();
+
+        assert_eq!(
+            name_to_channel,
+            vec![("Bass", 2), ("Drums", 9), ("Guitar", 1), ("Piano", 0),]
+        );
+
+        // Verify programs match
+        let mut name_to_program: Vec<(&str, u8)> = data
+            .tracks
+            .iter()
+            .map(|t| (t.name.as_str(), t.program))
+            .collect();
+        name_to_program.sort();
+        assert_eq!(
+            name_to_program,
+            vec![("Bass", 33), ("Drums", 0), ("Guitar", 25), ("Piano", 0),]
+        );
+
+        // Verify notes per track
+        let mut name_to_notes: Vec<(&str, usize)> = data
+            .tracks
+            .iter()
+            .map(|t| (t.name.as_str(), t.notes.len()))
+            .collect();
+        name_to_notes.sort();
+        assert_eq!(
+            name_to_notes,
+            vec![("Bass", 1), ("Drums", 1), ("Guitar", 1), ("Piano", 1),]
+        );
+    }
+
+    #[test]
+    fn load_midi_empty_track_does_not_shift_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty_track_shift.mid");
+
+        // Track 0: name "Empty" but NO notes
+        let empty_track = vec![track_name_event(b"Empty", 0), end_of_track(0)];
+
+        // Track 1: "Lead" on channel 0 with notes
+        let lead_track = vec![
+            track_name_event(b"Lead", 0),
+            note_on(0, 60, 80, 0),
+            note_off(0, 60, 0, 480),
+            end_of_track(0),
+        ];
+
+        // Track 2: "Rhythm" on channel 1 with notes
+        let rhythm_track = vec![
+            track_name_event(b"Rhythm", 0),
+            note_on(1, 64, 90, 0),
+            note_off(1, 64, 0, 480),
+            end_of_track(0),
+        ];
+
+        let header = Header::new(Format::Parallel, Timing::Metrical(num::u15::new(480)));
+        write_midi(&path, header, vec![empty_track, lead_track, rhythm_track]);
+
+        let data = load_midi(&path).unwrap();
+        assert_eq!(data.tracks.len(), 2);
+
+        let mut names: Vec<&str> = data.tracks.iter().map(|t| t.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["Lead", "Rhythm"]);
     }
 }
