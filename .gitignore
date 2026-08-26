@@ -1,0 +1,6 @@
+/target
+*.feedpak
+*.midi
+*.mid
+feedpak-spec
+testing

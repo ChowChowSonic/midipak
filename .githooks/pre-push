@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+#
+# Git pre-push hook — runs the CI pipeline before pushing.
+#
+# To activate:
+#   git config core.hooksPath .githooks
+#
+exec ./scripts/pre-push.sh
